@@ -96,8 +96,10 @@ pub(crate) fn page_travel(columns: usize) -> f32 {
     }
 }
 
+/// Opacity of the page `relative` slots from the middle. Linear, so the page
+/// leaving and the page arriving always sum to 1: a true crossfade with no dip.
 pub(crate) fn page_opacity(relative: f32) -> f32 {
-    (1.0 - relative.abs() * 1.5).clamp(0.0, 1.0)
+    (1.0 - relative.abs()).clamp(0.0, 1.0)
 }
 
 /// Whether an event is the window's redraw request, which every arrangement
@@ -821,8 +823,8 @@ mod tests {
     fn fade_and_single_column_travel_match() {
         for (relative, expected) in [
             (0.0, 1.0),
-            (0.5, 0.25),
-            (-0.5, 0.25),
+            (0.5, 0.5),
+            (-0.5, 0.5),
             (1.0, 0.0),
             (-2.0, 0.0),
         ] {
@@ -830,6 +832,19 @@ mod tests {
         }
         assert_eq!(translation(Arrangement::Pages(1), 1, 0.5, WIDTH).x, -150.0);
         assert_eq!(translation(Arrangement::Pages(0), 1, -0.5, WIDTH).x, 150.0);
+    }
+
+    #[test]
+    fn paging_is_a_true_crossfade_whose_opacities_always_sum_to_one() {
+        // The centre page sits at `-offset` from the middle slot and the page
+        // being revealed at `1 - offset` (or `-1 - offset` going back).
+        for step in 0..=20 {
+            let offset = step as f32 / 20.0;
+            let forward = page_opacity(-offset) + page_opacity(1.0 - offset);
+            let backward = page_opacity(offset) + page_opacity(-1.0 + offset);
+            assert!((forward - 1.0).abs() < 1e-6, "forward at {offset}: {forward}");
+            assert!((backward - 1.0).abs() < 1e-6, "backward at {offset}: {backward}");
+        }
     }
 
     #[test]

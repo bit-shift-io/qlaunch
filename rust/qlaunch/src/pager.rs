@@ -6,6 +6,13 @@ use std::time::{Duration, Instant};
 /// Fling velocity at or above which the release adds half a page of bias.
 const FLING: f32 = 300.0;
 
+/// Settle curve: quartic ease-out. It leaves the release point faster than the
+/// old cubic (a quarter of the time covers 68% of the distance, not 58%), so the
+/// page answers the finger at once and the long tail is a gentle landing.
+pub(crate) fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)
+}
+
 fn wrap(index: i64, count: usize) -> usize {
     if count == 0 {
         return 0;
@@ -197,8 +204,7 @@ impl Pager {
         } else {
             (elapsed / total).clamp(0.0, 1.0)
         };
-        let eased = 1.0 - (1.0 - t).powi(3);
-        self.offset = from + (to - from) * eased;
+        self.offset = from + (to - from) * ease_out(t);
         if t < 1.0 {
             return false;
         }
@@ -225,6 +231,30 @@ mod tests {
 
     const D: Duration = Duration::from_millis(300);
     const EPS: f32 = 1e-4;
+
+    /// Progress of a settle at half its duration, whatever the curve.
+    fn halfway() -> f32 {
+        ease_out(0.5)
+    }
+
+    #[test]
+    fn the_settle_curve_starts_fast_and_ends_exactly_on_the_page() {
+        assert_eq!(ease_out(0.0), 0.0);
+        assert_eq!(ease_out(1.0), 1.0);
+        let mut previous = 0.0;
+        for step in 1..=100 {
+            let eased = ease_out(step as f32 / 100.0);
+            // `f32` rounds the last sliver of the tail to exactly 1.0.
+            assert!(eased >= previous, "went backwards at step {step}");
+            if step <= 90 {
+                assert!(eased > previous, "stalled at step {step}");
+            }
+            previous = eased;
+        }
+        // Most of the travel happens early: a quarter of the time covers well
+        // over half the distance, so a release feels immediate, not laggy.
+        assert!(ease_out(0.25) > 0.6);
+    }
 
     fn assert_offset(pager: &Pager, expected: f32) {
         assert!(
@@ -284,15 +314,15 @@ mod tests {
             let mut pager = Pager::new(3, 1);
             pager.step(direction, now, D);
             pager.tick(now + D / 2);
-            assert_offset(&pager, direction as f32 * 0.875);
+            assert_offset(&pager, direction as f32 * halfway());
 
             pager.begin_drag();
             assert!(!pager.is_animating());
             assert!(pager.is_dragging());
             assert_eq!(pager.committed(), 1);
-            assert_offset(&pager, direction as f32 * 0.875);
+            assert_offset(&pager, direction as f32 * halfway());
             pager.drag(0.0, 300.0);
-            assert_offset(&pager, direction as f32 * 0.875);
+            assert_offset(&pager, direction as f32 * halfway());
         }
     }
 
@@ -304,19 +334,21 @@ mod tests {
         pager.tick(now + D / 2);
         pager.begin_drag();
         pager.drag(30.0, 300.0);
-        assert_offset(&pager, 0.775);
+        assert_offset(&pager, halfway() - 0.1);
         pager.drag(90.0, 300.0);
-        assert_offset(&pager, 0.575);
+        assert_offset(&pager, halfway() - 0.3);
         pager.drag(300.0, 300.0);
         assert_eq!(pager.committed(), 1);
-        assert_offset(&pager, -0.125);
+        assert_offset(&pager, halfway() - 1.0);
     }
 
     #[test]
     fn interrupted_drag_can_cross_and_wrap_a_page_boundary() {
-        for (page, direction, expected_page, expected_offset) in
-            [(2, 1, 0, 0.075), (0, -1, 2, -0.075)]
-        {
+        let past_the_boundary = halfway() + 0.2 - 1.0;
+        for (page, direction, expected_page, expected_offset) in [
+            (2, 1, 0, past_the_boundary),
+            (0, -1, 2, -past_the_boundary),
+        ] {
             let now = Instant::now();
             let mut pager = Pager::new(3, page);
             pager.step(direction, now, D);
@@ -340,13 +372,15 @@ mod tests {
         pager.tick(now + D / 2);
         pager.begin_drag();
         pager.drag(112.5, 300.0);
-        assert_offset(&pager, 0.5);
+        let taken_over = halfway() - 0.375;
+        assert_offset(&pager, taken_over);
         pager.end_drag(0.0, 300.0, now + D, D);
         pager.tick(now + D + D / 2);
-        assert_offset(&pager, 0.9375);
+        let resumed = taken_over + (1.0 - taken_over) * halfway();
+        assert_offset(&pager, resumed);
         pager.begin_drag();
         pager.drag(75.0, 300.0);
-        assert_offset(&pager, 0.6875);
+        assert_offset(&pager, resumed - 0.25);
     }
 
     #[test]
