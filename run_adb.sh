@@ -18,5 +18,9 @@ if ! command -v adb >/dev/null 2>&1; then
   exit 1
 fi
 
+if [ "$MODE" = debug ]; then
+  echo "run_adb: installing a DEBUG build: the Rust code is unoptimized and" >&2
+  echo "run_adb: stutters on device. Use release (./run_adb.sh) to judge smoothness." >&2
+fi
 adb install -r "$APK"
 adb shell am start -W -n bitshift.qlaunch/.MainActivity

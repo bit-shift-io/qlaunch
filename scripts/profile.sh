@@ -15,6 +15,20 @@ fi
 
 "${ADB[@]}" get-state >/dev/null
 
+# A debuggable install carries the unoptimized (debug-profile) Rust library:
+# ~10 ms/frame of untimed renderer work, 80% main-thread CPU, and 14% of frames
+# over 15 ms on the tablet, against ~1.6% for release. Those numbers describe
+# the build, not the launcher, so refuse unless asked.
+if "${ADB[@]}" shell dumpsys package bitshift.qlaunch | tr -d '\r' | grep -q 'DEBUGGABLE'; then
+  if [ "${ALLOW_DEBUG:-}" != 1 ]; then
+    echo "profile: bitshift.qlaunch on the device is a debuggable (debug) build." >&2
+    echo "profile: its frame times are not representative. Install a release build" >&2
+    echo "profile: (bash scripts/build.sh release) or set ALLOW_DEBUG=1 to override." >&2
+    exit 2
+  fi
+  echo "profile: WARNING profiling a debuggable build (ALLOW_DEBUG=1)" >&2
+fi
+
 if [ -z "$LAYER" ]; then
   # `--list` includes helper layers ("ActivityRecordInputSink ...") and both a
   # container and its buffer layer. The buffer layer is the clean line with the

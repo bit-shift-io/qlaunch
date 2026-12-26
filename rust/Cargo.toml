@@ -10,3 +10,11 @@ android-activity = { git = "https://github.com/Santuzius/android-activity", tag 
 
 [profile.release]
 strip = "debuginfo"
+
+# A debug install is still used on device. Unoptimised dependencies (wgpu,
+# iced) cost ~10 ms/frame there, so optimise them and keep own code debuggable.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
