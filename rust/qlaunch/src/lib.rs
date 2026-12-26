@@ -368,6 +368,157 @@ pub(crate) mod tests {
         let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(10)));
     }
 
+    fn app_item(id: &str, group: &str, folder: Option<&str>, has_app: bool) -> Item {
+        Item {
+            id: id.into(),
+            group_id: group.into(),
+            label: id.into(),
+            label_overridden: false,
+            app: has_app.then(|| AppRef {
+                package: id.into(),
+                activity: String::new(),
+            }),
+            shortcut: None,
+            uninstalled: false,
+            order: 0,
+            icon_override: None,
+            folder_group_id: folder.map(Into::into),
+        }
+    }
+
+    fn packages(apps: Vec<AppRef>) -> Vec<String> {
+        apps.into_iter().map(|a| a.package).collect()
+    }
+
+    #[test]
+    fn page_icons_load_in_page_order_with_folder_members_after_their_tile() {
+        let items = vec![
+            app_item("a", "g0", None, true),
+            app_item("tile", "g0", Some("fold"), false),
+            app_item("b", "g0", None, true),
+            app_item("m1", "fold", None, true),
+            app_item("m2", "fold", None, true),
+            app_item("c", "g1", None, true),
+            app_item("a", "g1", None, true),
+            app_item("elsewhere", "g2", None, true),
+        ];
+        let (g0, g1) = (String::from("g0"), String::from("g1"));
+        let wanted = page_icon_apps(&items, &[&g0, &g1]);
+        // Duplicates keep their first position; other groups are ignored.
+        assert_eq!(packages(wanted), ["a", "m1", "m2", "b", "c"]);
+    }
+
+    #[test]
+    fn a_package_change_invalidates_only_the_icons_that_changed() {
+        let revision = |package: &str, revision: i64| core::IconRevision {
+            app: AppRef {
+                package: package.into(),
+                activity: String::new(),
+            },
+            revision,
+        };
+        let key = |package: &str| AppRef {
+            package: package.into(),
+            activity: String::new(),
+        };
+        let mut app = app();
+        app.snapshot.as_mut().unwrap().icon_revisions = vec![
+            revision("kept", 1),
+            revision("updated", 1),
+            revision("removed", 1),
+        ];
+        for package in ["kept", "updated", "removed"] {
+            app.icons.insert(
+                key(package),
+                image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+            );
+        }
+        // One app updated, one uninstalled, one installed: a store update or an
+        // install while the launcher was away looks exactly like this.
+        let mut next = app.snapshot.clone().unwrap();
+        next.icon_revisions = vec![
+            revision("kept", 1),
+            revision("updated", 2),
+            revision("added", 1),
+        ];
+        app.apply_snapshot(next, false);
+        assert!(app.icons.contains_key(&key("kept")), "an unchanged icon was dropped");
+        assert!(!app.icons.contains_key(&key("updated")));
+        assert!(!app.icons.contains_key(&key("removed")));
+    }
+
+    #[test]
+    fn a_reloaded_snapshot_reloads_missing_icons_even_with_the_dashboard_on() {
+        let mut app = app();
+        let first = item(&app, "calculator");
+        let snapshot = app.snapshot.as_mut().unwrap();
+        snapshot.items = vec![first];
+        snapshot.settings.dashboard_widget_enabled = true;
+        let loaded = snapshot.clone();
+        app.reindex_items();
+        // No icon is held, as after an invalidation.
+        let _ = app.update(Message::Loaded(Ok(loaded)));
+        assert!(
+            !app.pending.is_empty(),
+            "icons stayed unloaded after a snapshot reload"
+        );
+    }
+
+    #[test]
+    fn over_the_cap_only_icons_no_page_needs_are_evicted() {
+        let mut app = app();
+        app.density = 1.0;
+        let group = app.snapshot.as_ref().unwrap().page_ids[0].clone();
+        let snapshot = app.snapshot.as_mut().unwrap();
+        // 300 px icons cap the cache at 69 decoded icons.
+        snapshot.settings.icon_size = 300;
+        snapshot.items = (0..60)
+            .map(|i| app_item(&format!("page{i}"), &group, None, true))
+            .collect();
+        app.reindex_items();
+        let handle = || image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        let key = |package: String| AppRef {
+            package,
+            activity: String::new(),
+        };
+        for i in 0..10 {
+            app.icons.insert(key(format!("page{i}")), handle());
+        }
+        for i in 0..30 {
+            app.icons.insert(key(format!("stale{i}")), handle());
+        }
+        // 40 held + 50 missing is over the cap of 69.
+        let _ = app.warm_icons();
+        for i in 0..10 {
+            assert!(
+                app.icons.contains_key(&key(format!("page{i}"))),
+                "loaded icon page{i} on a visible page was evicted"
+            );
+        }
+        assert!(!app.icons.contains_key(&key("stale0".into())));
+        assert_eq!(app.pending.len(), 50);
+    }
+
+    #[test]
+    fn frames_during_a_settle_start_no_icon_loads_until_the_page_commits() {
+        let mut app = app();
+        let first = item(&app, "calculator");
+        app.snapshot.as_mut().unwrap().items = vec![first];
+        app.reindex_items();
+        app.step(-1);
+        // A frame at the animation's start is mid-settle: nothing has committed.
+        let _ = app.update(Message::Frame(Instant::now()));
+        assert!(app.pager.is_animating());
+        assert!(
+            app.pending.is_empty(),
+            "a mid-settle frame must not walk the pages for icons"
+        );
+        // The committing frame warms the new neighbourhood.
+        settle(&mut app);
+        assert!(!app.pager.is_animating());
+        assert!(!app.pending.is_empty());
+    }
+
     #[test]
     fn paging_wraps_and_home_uses_the_core_role() {
         let mut app = app();
@@ -1868,6 +2019,73 @@ fn index_items(snapshot: &core::ModelSnapshot) -> HashMap<AppRef, usize> {
     index
 }
 
+/// Apps whose icons the given pages draw, in load order: each group's items in
+/// display order, a folder tile's members right after the tile. A folder tile
+/// draws its first four members, so those are warmed even though they are not
+/// items of the page. Two linear passes over `items`, however many groups.
+fn page_icon_apps(items: &[Item], groups: &[&Id]) -> Vec<AppRef> {
+    let mut by_group: HashMap<&Id, Vec<&Item>> = groups.iter().map(|g| (*g, Vec::new())).collect();
+    for item in items {
+        if let Some(bucket) = by_group.get_mut(&item.group_id) {
+            bucket.push(item);
+        }
+    }
+    let mut folders: HashMap<&Id, Vec<&Item>> = HashMap::new();
+    for bucket in by_group.values() {
+        for item in bucket {
+            if let Some(folder) = item.folder_group_id.as_ref() {
+                folders.entry(folder).or_default();
+            }
+        }
+    }
+    for item in items {
+        if let Some(members) = folders.get_mut(&item.group_id) {
+            members.push(item);
+        }
+    }
+    let mut wanted = Vec::new();
+    let mut seen: HashSet<&AppRef> = HashSet::new();
+    for group in groups {
+        for item in &by_group[group] {
+            if let Some(app) = item.app.as_ref()
+                && seen.insert(app)
+            {
+                wanted.push(app.clone());
+            }
+            let Some(folder) = item.folder_group_id.as_ref() else {
+                continue;
+            };
+            for member in &folders[folder] {
+                if let Some(app) = member.app.as_ref()
+                    && seen.insert(app)
+                {
+                    wanted.push(app.clone());
+                }
+            }
+        }
+    }
+    wanted
+}
+
+/// Apps whose cached icon can no longer be trusted: revision changed, or the
+/// app is in only one of the two lists (installed or uninstalled meanwhile).
+fn changed_icon_apps(old: &[core::IconRevision], new: &[core::IconRevision]) -> Vec<AppRef> {
+    let old_by_app: HashMap<&AppRef, i64> = old.iter().map(|r| (&r.app, r.revision)).collect();
+    let new_by_app: HashMap<&AppRef, i64> = new.iter().map(|r| (&r.app, r.revision)).collect();
+    let mut changed: Vec<AppRef> = old_by_app
+        .iter()
+        .filter(|(app, revision)| new_by_app.get(*app) != Some(revision))
+        .map(|(app, _)| (*app).clone())
+        .collect();
+    changed.extend(
+        new_by_app
+            .keys()
+            .filter(|app| !old_by_app.contains_key(*app))
+            .map(|app| (*app).clone()),
+    );
+    changed
+}
+
 /// Core calls perform JNI and disk IO. Never execute them on iced's UI thread.
 fn work<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
@@ -2137,13 +2355,18 @@ impl App {
 
     fn apply_snapshot(&mut self, snapshot: core::ModelSnapshot, first: bool) {
         let current = self.current_group_id().cloned();
-        // A package update may change an icon without changing its AppRef.
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|old| old.icon_revisions != snapshot.icon_revisions)
+        // A package update may change an icon without changing its AppRef, so
+        // drop the icons of apps whose revision changed or that came or went.
+        // Any one app updating used to clear every icon, which flashed every
+        // tile back to a placeholder on return from a background store update.
+        if let Some(old) = self.snapshot.as_ref()
+            && old.icon_revisions != snapshot.icon_revisions
         {
-            self.icons.clear();
+            let changed = changed_icon_apps(&old.icon_revisions, &snapshot.icon_revisions);
+            log::info!("icon revisions changed for {} app(s)", changed.len());
+            for app in &changed {
+                self.icons.remove(app);
+            }
         }
         self.snapshot = Some(snapshot);
         self.reindex_items();
@@ -3707,7 +3930,10 @@ impl App {
                     let dashboard = snapshot.settings.dashboard_widget_enabled;
                     self.apply_snapshot(snapshot, first);
                     if dashboard {
-                        return self.dashboard_refresh();
+                        // Returning here skipped the shared `warm_icons` at the
+                        // end of `update`, so icons dropped by this snapshot
+                        // stayed placeholders until an unrelated message.
+                        return Task::batch([self.dashboard_refresh(), self.warm_icons()]);
                     }
                 }
                 Err(error) => self.error = Some(error),
@@ -3816,6 +4042,10 @@ impl App {
                     let reset = self.reset_scroll();
                     return Task::batch([reset, self.warm_icons()]);
                 }
+                // Mid-settle frames change only the offset. Skip the shared
+                // `warm_icons` at the end of `update`: it walks every page
+                // each call, and the page set cannot change before a commit.
+                return Task::none();
             }
             Message::Search => {
                 if self.folder.is_some()
@@ -4582,17 +4812,18 @@ impl App {
             return Task::none();
         }
         // A bounded decoded working set (~24 MiB at 162px), not a second raster
-        // cache of whole tiles. Clear at the cap; current page is loaded first.
+        // cache of whole tiles. At the cap, icons no page needs are evicted;
+        // the current page is loaded first.
         let size = (snapshot.settings.icon_size as f32 * self.density)
             .round()
             .clamp(1.0, 300.0) as u32;
         let limit = (24 * 1024 * 1024 / (size * size * 4)).max(1) as usize;
-        let wanted: Vec<_> = if self.searching || self.folder.is_some() {
+        // Every icon the view draws, bounded by the cap; the missing ones load.
+        let needed: Vec<AppRef> = if self.searching || self.folder.is_some() {
             self.visible_items()
                 .into_iter()
                 .filter_map(|i| i.app.clone())
                 .take(limit)
-                .filter(|a| !self.icons.contains_key(a))
                 .collect()
         } else {
             // The current page first, then its neighbours, so a fling never
@@ -4607,44 +4838,23 @@ impl App {
                     groups.push(group);
                 }
             }
-            // A folder tile draws its first four members, so their icons are
-            // warmed too even though they are not items of this page.
-            let mut wanted: Vec<AppRef> = Vec::new();
-            let mut seen: HashSet<AppRef> = HashSet::new();
-            for group in groups {
-                for item in snapshot.items.iter().filter(|item| &item.group_id == group) {
-                    if let Some(app) = item.app.as_ref()
-                        && seen.insert(app.clone())
-                    {
-                        wanted.push(app.clone());
-                    }
-                    let Some(folder_id) = item.folder_group_id.as_ref() else {
-                        continue;
-                    };
-                    for member in snapshot
-                        .items
-                        .iter()
-                        .filter(|member| &member.group_id == folder_id)
-                    {
-                        if let Some(app) = member.app.as_ref()
-                            && seen.insert(app.clone())
-                        {
-                            wanted.push(app.clone());
-                        }
-                    }
-                }
-            }
-            wanted
-                .into_iter()
-                .take(limit)
-                .filter(|a| !self.icons.contains_key(a))
-                .collect()
+            let mut needed = page_icon_apps(&snapshot.items, &groups);
+            needed.truncate(limit);
+            needed
         };
+        let wanted: Vec<AppRef> = needed
+            .iter()
+            .filter(|a| !self.icons.contains_key(*a))
+            .cloned()
+            .collect();
         if wanted.is_empty() {
             return Task::none();
         }
         if self.icons.len() + wanted.len() > limit {
-            self.icons.clear();
+            // Over the cap: drop only icons no visible page needs. Clearing
+            // everything made every tile fall back to a placeholder at once.
+            let keep: HashSet<&AppRef> = needed.iter().collect();
+            self.icons.retain(|app, _| keep.contains(app));
         }
         let wanted: Vec<_> = wanted
             .into_iter()

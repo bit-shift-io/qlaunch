@@ -837,3 +837,75 @@ Oct 28 APK cannot be updated in place — it was signed with a debug key that is
 not on this machine — so the fix was verified as the side-by-side
 `bitshift.qlaunch.blanktest` package; see `TODO.md` for how to install it as the
 real Home without losing the saved layout.
+
+## Tablet stutter: a debug build was installed (2026-12-26)
+
+Reported: micro-stutter when paging and scrolling on the iPlay60 mini Turbo
+(90 Hz, Android 14). The installed `libqlaunch.so` was the **debug-profile**
+Rust build (41.5 MB stripped, matching the local `debug` build to within 0.5 KB;
+the release build is 16.1 MB) in an APK still named `app-release.apk`.
+
+Method: `scripts/profile.sh` (SurfaceFlinger present cadence), plus Perfetto
+(sched, freq, gfx) over six alternating `adb input swipe` drags, and `simpleperf`
+via `run-as` on the debuggable build. Frame submission = start-to-start
+`QueuePresentKHR` on `android_main`, motion only (gaps over 40 ms are idle time
+between synthetic gestures and are excluded from the drop rate).
+
+| | Debug (as found) | Release |
+| --- | ---: | ---: |
+| `profile.sh` median run, intervals over 1.5x | 1.6% (p99 22 ms) | 0.0% (p99 11.2 ms) |
+| Perfetto single-frame drops (15-40 ms) | 12.4% | 3-5% |
+| Perfetto p99 submission interval | 22 ms | 17 ms |
+| Main thread CPU in motion | 81% of a core | 35% of a core |
+
+The app's own `update`/`view`/`layout`/`draw` probes read about 1.5 ms per frame
+on both builds, so they did not show the problem: the cost was in the
+unoptimised renderer (68% of main-thread samples in `libqlaunch.so`, 8% in
+`memmove`/allocator), which the probes do not cover.
+
+Changes:
+
+- `profile.sh` refuses a debuggable install (`ALLOW_DEBUG=1` overrides);
+  `scripts/test_profile_guard.sh` covers it. `run_adb.sh debug` warns.
+- `[profile.dev]` now builds dependencies at `opt-level = 3` and the workspace
+  at 1. A debug install went from 81% to 35% main-thread CPU and from 12.4% to
+  4.8% single-frame drops, the same as release.
+- `Message::Frame` no longer runs `warm_icons` on mid-settle frames (it walked
+  every page about 36 times per settle). `update` p95 fell from about 0.16 ms
+  to 0.02 ms.
+- `warm_icons` builds its page list in two linear passes (`page_icon_apps`) and,
+  over the cache cap, evicts only icons no visible page needs instead of
+  `clear()`, which put every tile back on a placeholder at once.
+
+Tried and dropped: `lto = "fat"` + `codegen-units = 1` shrank the library to
+13.6 MB but showed no change in main-thread CPU (35-36% for baseline, code-only
+and LTO across three interleaved rounds each) or in drop rate (4.2%, 4.2%, 3.9%).
+
+Caveats: Perfetto drop rates drift between sessions by several points (the same
+build read 0.9% early and 3-5% later), so only interleaved runs were compared.
+Synthetic swipes have no finger velocity variation, and about 4% of frames are
+still submitted 15-40 ms apart in every build; half of those wait about 11 ms in
+`AcquireNextImageKHR` (swapchain backlog) and half sleep outside Vulkan. The
+cause is not identified and the settle-end suspicion is unconfirmed. Next steps:
+time wgpu prepare/render/present inside the renderer, and test with a real
+finger.
+
+## Icons dropped on return to the launcher (2026-12-26)
+
+Not a memory-saving feature. `MemoryTrimPolicy.kt` has no caller and
+`onTrimMemory` only logs, so memory pressure never clears the icon cache. Two
+bugs in `qlaunch/src/lib.rs` did:
+
+- `apply_snapshot` called `icons.clear()` whenever *any* app's `lastUpdateTime`
+  revision changed or an app was installed/uninstalled (a background store
+  update while the launcher was away is enough), sending every tile back to a
+  placeholder. It now drops only the apps that changed (`changed_icon_apps`),
+  as the core's own comment at `refresh_apps_now` already assumed.
+- With the dashboard widget on, `Message::Loaded` returned from
+  `dashboard_refresh()` and never reached the `warm_icons()` at the end of
+  `update`, so dropped icons stayed placeholders until an unrelated message.
+  It now batches both.
+
+Still full-cache clears by design: a display density change (`Message::Density`).
+The log line `icon revisions changed for N app(s)` (tag `qlaunch`) shows how many
+icons an invalidation dropped.
